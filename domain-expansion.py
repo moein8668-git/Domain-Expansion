@@ -998,7 +998,13 @@ async def fetch(client, url, retries=2, max_bytes=10_000_000, **kw):
                         if len(buf) + len(chunk) > max_bytes:
                             raise SourceError(f"response too large (> {max_bytes} bytes)")
                         buf.extend(chunk)
-                    return httpx.Response(r.status_code, headers=r.headers, content=bytes(buf), request=r.request)
+                    # aiter_bytes() already decoded Content-Encoding; drop the stale
+                    # encoding/length headers so the returned Response isn't decoded twice.
+                    headers = [(k, v) for k, v in r.headers.items()
+                               if k.lower() not in ("content-encoding", "content-length",
+                                                    "transfer-encoding")]
+                    return httpx.Response(r.status_code, headers=headers,
+                                          content=bytes(buf), request=r.request)
                 if r.status_code in RETRY_STATUSES:
                     last_err = SourceError(f"HTTP {r.status_code}")
                     if attempt < retries:
