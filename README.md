@@ -88,6 +88,8 @@ From the menu:
 | `7` | Usage examples |
 | `q` | Quit |
 
+In an interactive terminal, use ↑/↓ (or `j`/`k`) to move the highlight, Enter to open, edit, or toggle the highlighted item, and Esc to go back. Every settings screen ends with a `[0] back` row, so pressing `0` always returns to the menu. Pressing a menu number such as `2` still opens that section directly; switches toggle with Enter; other values are entered after pressing Enter. You can also type a flag command at the bottom `cmd ❯` line, such as `-d example.com` or `--dork-pages 5`. The Sources screen lists every source with an on/off switch and lets you set API keys, which are saved to a `.env` file next to the script; the Tools screen can install any missing tool per row. Pressing `i` clears the screen and resets the dashboard without changing settings. Use `0` to scan; `7` shows examples and returns cleanly. Piped/non-interactive use falls back to the numbered prompt. The CLI flags below still work exactly as before for non-interactive use.
+
 Useful direct commands:
 
 ```bash
@@ -163,6 +165,8 @@ python3 domain-expansion.py -d example.com --dork --no-google
 | `NO_COLOR` | UI | Disable ANSI color and animation |
 
 API keys are read from the environment and are never written to config files by the tool.
+
+API keys can also be entered from the interactive Sources screen; they are saved to `.env` next to `domain-expansion.py` and loaded automatically on the next run (existing environment variables take precedence).
 
 ---
 
@@ -263,6 +267,7 @@ API keys are read from the environment and are never written to config files by 
 | `--install-tools` | Install missing tools (pinned versions) with Go, then exit |
 | `--no-tool-check` | Don't ask about missing tools |
 | `-h, --help [section]` | Help overview or a specific section |
+| `--help-full` | Complete guide: every option, default, env var, menu key and example |
 
 Help sections:
 

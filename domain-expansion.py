@@ -46,6 +46,20 @@ from urllib.parse import urljoin, urlparse, urlsplit
 
 import httpx
 
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+if msvcrt is None:
+    try:
+        import select as select_mod
+        import termios
+        import tty as tty_mod
+    except ImportError:
+        select_mod = termios = tty_mod = None
+else:
+    select_mod = termios = tty_mod = None
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
@@ -187,6 +201,10 @@ def fg(c):
     return f"\033[38;2;{c[0]};{c[1]};{c[2]}m"
 
 
+def bg(c):
+    return f"\033[48;2;{c[0]};{c[1]};{c[2]}m"
+
+
 def grad(t, stops=None):
     """Cursed gradient lookup; t ping-pongs so any offset stays in range."""
     stops = stops or STOPS
@@ -324,6 +342,20 @@ def art_fire_frame(lines, width, tick, burn_frames=24):
     return out
 
 
+FRAME_DT = 0.05   # one animation frame everywhere: constant speed, no phase sprint
+TYPE_STEP = 3     # chars revealed per frame while the title/tagline type in
+
+
+def _paced(fn, dt=FRAME_DT):
+    """Run one animation frame, sleeping only the remainder of dt so render
+    cost never changes the perceived speed."""
+    start = time.perf_counter()
+    fn()
+    rest = dt - (time.perf_counter() - start)
+    if rest > 0:
+        time.sleep(rest)
+
+
 def _ghost(text):
     if not text:
         return ""
@@ -416,7 +448,7 @@ def _hero_panel_rows(height, title_n=None, tag_n=None, full=False):
     return panel
 
 
-def _dashboard_panel(interactive=True, title_n=None, tag_n=None):
+def _dashboard_panel(interactive=True, title_n=None, tag_n=None, selected=None):
     """Right-hand console panel (62 x 21): brand above, menu box beside the hand."""
     width = MENU_BOX_W
     rows = [" " * width for _ in range(DASH_HEIGHT)]
@@ -439,15 +471,16 @@ def _dashboard_panel(interactive=True, title_n=None, tag_n=None):
     rows[3] = _panel_typed(TAGLINE, width, g_n, tag_style,
                            cursor=(tag_n is not None and 0 < g_n < len(TAGLINE)))
 
-    for i, line in enumerate(_menu_box_lines(interactive)):
+    for i, line in enumerate(_menu_box_lines(interactive, selected=selected)):
         idx = DASH_MENU_TOP + i
         if idx < len(rows):
             rows[idx] = line
     return rows
 
 
-def _dashboard_lines(art, interactive=True, title_n=None, tag_n=None):
-    panel = _dashboard_panel(interactive=interactive, title_n=title_n, tag_n=tag_n)
+def _dashboard_lines(art, interactive=True, title_n=None, tag_n=None, selected=None):
+    panel = _dashboard_panel(interactive=interactive, title_n=title_n, tag_n=tag_n,
+                             selected=selected)
     return ["  " + a + HERO_GAP + p for a, p in zip(art, panel)]
 
 
@@ -505,21 +538,23 @@ def show_banner(out=None, full=True):
         try:
             # 1) the hand seal ignites: a flame front climbs the art from below
             for k in range(burn_frames):
-                emit(art_fire_frame(lines, width, k, burn_frames), title_n=0, tag_n=0)
-                time.sleep(0.05)
+                _paced(lambda k=k: emit(art_fire_frame(lines, width, k, burn_frames),
+                                        title_n=0, tag_n=0))
             # 2) title ignites letter by letter while the hand keeps smoldering
             base_tick = burn_frames
-            for n in range(1, len(TITLE_SPACED) + 1):
-                emit(art_fire_frame(lines, width, base_tick + n, burn_frames),
-                     title_n=n, tag_n=0)
-                time.sleep(0.024)
+            for f in range((len(TITLE_SPACED) + TYPE_STEP - 1) // TYPE_STEP):
+                t_n = min(len(TITLE_SPACED), (f + 1) * TYPE_STEP)
+                _paced(lambda f=f, t_n=t_n: emit(
+                    art_fire_frame(lines, width, base_tick + f, burn_frames),
+                    title_n=t_n, tag_n=0))
             # 3) tagline types in, embers still drifting around the seal
             max_tag = len(TAGLINE)
-            t0 = base_tick + len(TITLE_SPACED)
-            for n in range(1, max_tag + 1):
-                emit(art_fire_frame(lines, width, t0 + n, burn_frames),
-                     title_n=len(TITLE_SPACED), tag_n=n)
-                time.sleep(0.016)
+            t0 = base_tick + (len(TITLE_SPACED) + TYPE_STEP - 1) // TYPE_STEP
+            for f in range((max_tag + TYPE_STEP - 1) // TYPE_STEP):
+                g_n = min(max_tag, (f + 1) * TYPE_STEP)
+                _paced(lambda f=f, g_n=g_n: emit(
+                    art_fire_frame(lines, width, t0 + f, burn_frames),
+                    title_n=len(TITLE_SPACED), tag_n=g_n))
             # 4) settle into the final crimson seal
             emit(final_art, title_n=len(TITLE_SPACED), tag_n=max_tag)
             time.sleep(0.16)
@@ -546,26 +581,32 @@ def show_banner(out=None, full=True):
     try:
         first = True
         for k in range(burn_frames):
-            art = art_fire_frame(lines, width, k, burn_frames)
-            if not first:
-                err.write(f"\033[{height}A")
-            err.write("\n".join(indent + l for l in art) + "\n")
-            err.flush()
-            first = False
-            time.sleep(0.05)
+            def burn_step(k=k):
+                nonlocal first
+                art = art_fire_frame(lines, width, k, burn_frames)
+                if not first:
+                    err.write(f"\033[{height}A")
+                err.write("\n".join(indent + l for l in art) + "\n")
+                err.flush()
+                first = False
+            _paced(burn_step)
         err.write(f"\033[{height}A" + "\n".join(indent + l for l in final_art) + "\n")
         err.flush()
         time.sleep(0.08)
-        for n in range(1, len(TITLE_SPACED) + 1):
-            cur = (fg(EMBER) + "▌" + RESET) if n < len(TITLE_SPACED) else ""
-            err.write("\r\033[K" + indent + _title_paint(TITLE_SPACED[:n]) + cur)
-            err.flush()
-            time.sleep(0.022)
+        for n in range(1, len(TITLE_SPACED) + 1, TYPE_STEP):
+            t_n = min(n, len(TITLE_SPACED))
+            def title_step(t_n=t_n):
+                cur = (fg(EMBER) + "▌" + RESET) if t_n < len(TITLE_SPACED) else ""
+                err.write("\r\033[K" + indent + _title_paint(TITLE_SPACED[:t_n]) + cur)
+                err.flush()
+            _paced(title_step)
         err.write("\r\033[K" + indent + _title_paint(TITLE_SPACED) + "\n")
-        for n in range(0, len(TAGLINE) + 1, 2):
-            err.write("\r\033[K" + indent + _styled(TAGLINE[:n], DEEP_RED))
-            err.flush()
-            time.sleep(0.006)
+        for n in range(1, len(TAGLINE) + 1, TYPE_STEP):
+            g_n = min(n, len(TAGLINE))
+            def tag_step(g_n=g_n):
+                err.write("\r\033[K" + indent + _styled(TAGLINE[:g_n], DEEP_RED))
+                err.flush()
+            _paced(tag_step)
         err.write("\r\033[K" + indent + _styled(TAGLINE, DEEP_RED) + "\n")
         if full:
             err.write(indent + _styled("authorized targets only", ASH) + "\n")
@@ -794,7 +835,18 @@ def render_section(out, key):
     return True
 
 
-def _menu_box_lines(interactive):
+def _menu_entries(interactive):
+    items = []
+    if interactive:
+        items.append(("0", "scan", "Scan", "enumerate a domain", True))
+    for num, key, title, desc in MENU:
+        items.append((num, key, title, desc, False))
+    if interactive:
+        items.append(("q", "quit", "Quit", "", False))
+    return items
+
+
+def _menu_box_lines(interactive, selected=None):
     """Build the bordered menu box without leading indent (width MENU_BOX_W)."""
     inner = BOX_INNER
 
@@ -806,24 +858,22 @@ def _menu_box_lines(interactive):
     lines.append(_box_row([
         ("  " + _styled("MENU", SCARLET, True), "  MENU"),
     ], right=[(dim(VERSION) + "  ", VERSION + "  ")]))
-    lines.append(border("╞", "═", "╡"))
+    lines.append(border("├", "─", "┤"))
 
     # ---- menu entries (no icon column, single clean text row per item)
-    items = []
-    if interactive:
-        items.append(("0", "Scan", "enumerate a domain", True))
-    for num, key, title, desc in MENU:
-        items.append((num, title, desc, False))
-    if interactive:
-        items.append(("q", "Quit", "", False))
-
-    for num, title, desc, primary in items:
+    for idx, (num, key, title, desc, primary) in enumerate(_menu_entries(interactive)):
         # active item is dark red; the rest stay ember red / ash
         badge = _styled(f"[{num}]", DEEP_RED, True) if primary else mark(num)
         accent = DEEP_RED if primary else EMBER
         title_s = _styled(title.ljust(MENU_TITLE_W), accent, primary)
         desc_s = dim(desc) if desc else ""
         plain = f"  [{num}]  {title:<{MENU_TITLE_W}}" + (f"  {desc}" if desc else "")
+        if selected is not None and idx == selected:
+            plain = "❯ " + plain[2:]
+            plain_full = plain.ljust(inner)
+            styled = (BOLD + bg(CRIMSON) + fg(BONE) + plain_full + RESET) if USE_COLOR else plain_full
+            lines.append(_box_row([(styled, plain_full)]))
+            continue
         styled = "  " + badge + "  " + title_s + (("  " + desc_s) if desc else "")
         lines.append(_box_row([(styled, plain)]))
     lines.append(border("╰", "─", "╯"))
@@ -875,19 +925,21 @@ def show_console(out=None, interactive=True):
 
     try:
         for k in range(burn_frames):
-            emit(art_fire_frame(lines, width, k, burn_frames), title_n=0, tag_n=0)
-            time.sleep(0.05)
+            _paced(lambda k=k: emit(art_fire_frame(lines, width, k, burn_frames),
+                                    title_n=0, tag_n=0))
         base_tick = burn_frames
-        for n in range(1, len(TITLE_SPACED) + 1):
-            emit(art_fire_frame(lines, width, base_tick + n, burn_frames),
-                 title_n=n, tag_n=0)
-            time.sleep(0.024)
+        for f in range((len(TITLE_SPACED) + TYPE_STEP - 1) // TYPE_STEP):
+            t_n = min(len(TITLE_SPACED), (f + 1) * TYPE_STEP)
+            _paced(lambda f=f, t_n=t_n: emit(
+                art_fire_frame(lines, width, base_tick + f, burn_frames),
+                title_n=t_n, tag_n=0))
         max_tag = len(TAGLINE)
-        t0 = base_tick + len(TITLE_SPACED)
-        for n in range(1, max_tag + 1):
-            emit(art_fire_frame(lines, width, t0 + n, burn_frames),
-                 title_n=len(TITLE_SPACED), tag_n=n)
-            time.sleep(0.016)
+        t0 = base_tick + (len(TITLE_SPACED) + TYPE_STEP - 1) // TYPE_STEP
+        for f in range((max_tag + TYPE_STEP - 1) // TYPE_STEP):
+            g_n = min(max_tag, (f + 1) * TYPE_STEP)
+            _paced(lambda f=f, g_n=g_n: emit(
+                art_fire_frame(lines, width, t0 + f, burn_frames),
+                title_n=len(TITLE_SPACED), tag_n=g_n))
         emit(final_art, title_n=len(TITLE_SPACED), tag_n=max_tag)
         time.sleep(0.16)
     finally:
@@ -910,7 +962,129 @@ def show_help(section=None):
         out.write(f"  usage: {ice('domain-expansion -d <domain> [options]')}\n")
         render_menu(out, False)
         out.write(f"\n {mark('*')} {dim('details:')} {ice('domain-expansion -h <section>')}"
-                  f"  {dim('e.g.')} {ice('domain-expansion -h sources')}\n\n")
+                  f"  {dim('e.g.')} {ice('domain-expansion -h sources')}\n")
+        out.write(f" {mark('*')} {dim('full guide:')} {ice('domain-expansion --help-full')}\n\n")
+        return True
+    finally:
+        USE_COLOR = saved
+
+
+def show_full_help():
+    """Complete reference: every flag with defaults, env vars, menu keys, examples."""
+    global USE_COLOR
+    saved = USE_COLOR
+    USE_COLOR = (sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+                 and "--no-color" not in sys.argv)
+    out = sys.stdout
+
+    def flag(name, desc, *extra):
+        out.write(f"  {mark('*')} {ice(name.ljust(28))} {desc}\n")
+        for line in extra:
+            out.write(f"      {dim(line)}\n")
+
+    def note(*lines):
+        for line in lines:
+            out.write("  " + dim(line) + "\n")
+
+    def head(title):
+        out.write("\n" + section_str(title, 62) + "\n")
+
+    try:
+        head("DOMAIN EXPANSION · FULL REFERENCE")
+        note(f"{APP_NAME} {VERSION}: passive subdomain enumeration, dorking,",
+             "DNS/wildcard filtering and httpx probing in a single file.",
+             "Short help: -h or -h <section>.   This page: --help-full.",
+             "Only use it on targets you are authorized to test.")
+        head("USAGE")
+        for cmd, desc in ((f"{PROG}", "interactive menu (arrow keys)"),
+                          (f"{PROG} -d example.com", "scan one domain"),
+                          (f"{PROG} -l scope.txt", "scan a list file"),
+                          (f"{PROG} -l - < list.txt", "read domains from stdin")):
+            out.write(f"  {ice(cmd.ljust(34))} {dim(desc)}\n")
+        head("TARGET")
+        flag("-d, --domain <domain>", "single target domain")
+        note("Accepts bare domains, URLs, '*.site' wildcards and IDN names;",
+             "all are normalized to lowercase ASCII punycode.")
+        flag("-l, --list <file>", "domain list file, or - for stdin")
+        note("'#' comments and blank lines are skipped; an invalid line",
+             "stops the scan with its line number.")
+        head("SOURCES")
+        note("built-in: crtsh, crtname, certspotter, wayback, hackertarget,",
+             "          urlscan, anubis, rapiddns (certspotter token optional)",
+             "api keys: otx (OTX_API_KEY), shodan (SHODAN_API_KEY)",
+             "tools:    subfinder, assetfinder, amass when installed on PATH")
+        flag("-s, --sources <a,b>", "use only these sources (default: all usable)")
+        flag("-x, --exclude <a,b>", "skip these sources")
+        flag("--max-time <sec>", "per-phase cut-off, default 90",
+             "slow stragglers (often amass) are cancelled at this limit")
+        head("DORKING")
+        flag("--dork", "Bing + Google site: dorks (best effort)")
+        note("Search engines may block or captcha; dorking then stops and",
+             "keeps whatever it already found.")
+        flag("--no-google", "dork with Bing only")
+        flag("--dork-pages <n>", "pages per engine, default 3")
+        flag("--dork-delay <sec>", "pause between requests, default 3 + jitter")
+        head("DNS & PROBE")
+        flag("--resolve", "DNS resolve, drop NXDOMAIN, detect wildcard DNS")
+        note("Five random labels are probed first; hosts that only match the",
+             "wildcard IPs are kept but flagged (drop them with --strict-wildcard).")
+        flag("--strict-wildcard", "drop hosts sharing wildcard DNS IPs")
+        flag("--show-ips", "print resolved IPs next to hosts (implies --resolve)")
+        flag("--probe", "probe live hosts over http/https (implies --resolve)")
+        note("ProjectDiscovery httpx adds tech, web server, CDN/WAF, TLS,",
+             "SANs, favicon hash and bug-bounty flags. Without it the built-in",
+             "light probe returns status code + title only.")
+        flag("--urls-only", "output plain URLs only (requires --probe)")
+        flag("--json", "JSON Lines output (with or without --probe)")
+        flag("--insecure", "disable TLS verification (default: verification ON)")
+        flag("--verbose", "show why each host probe failed")
+        flag("-H, --header <k: v>", "custom header, repeatable (program RoE)",
+             "With custom headers, redirect following is disabled so headers",
+             "cannot leak cross-origin; opt back in with --allow-redirect-headers.")
+        flag("-rl, --rate-limit <n>", "max probe req/sec, default 0 = unlimited")
+        flag("--allow-redirect-headers", "keep redirects even with custom -H headers")
+        flag("--probe-timeout <sec>", "httpx stage limit, default 300")
+        flag("--no-resolve", "skip DNS filtering even with --probe")
+        flag("-t, --threads <n>", "concurrency, default 50, range 1-1000")
+        flag("--timeout <sec>", "network timeout per request, default 8")
+        head("OUTPUT & UI")
+        flag("-o, --output <file>", "save results (written incrementally)")
+        flag("--force", "overwrite an existing output file")
+        flag("--silent", "results only, pipe friendly")
+        flag("--no-banner", "skip the animated intro")
+        flag("--intro", "replay the intro animation, then exit")
+        flag("--no-color", "no colors, no animation")
+        flag("--no-prompt", "never ask interactive questions")
+        head("TOOLS & ENVIRONMENT")
+        flag("--check", "show installed tools and API keys, then exit")
+        flag("--install-tools", "install missing tools (pinned) with Go",
+             "subfinder v2.17.0, assetfinder v0.1.1, amass v4.2.0,",
+             "ProjectDiscovery httpx v1.13.1")
+        flag("--no-tool-check", "do not offer to install missing tools")
+        note("Env vars: SHODAN_API_KEY, OTX_API_KEY,",
+             "CERTSPOTTER_API_TOKEN or CERTSPOTTER_TOKEN.",
+             "A .env file next to the script is auto-loaded; keys entered in",
+             "the interactive Sources screen are saved there. Real",
+             "environment variables take precedence over .env.")
+        head("INTERACTIVE MENU")
+        note("0 scan · 1-7 open a section · q quit",
+             "digits jump straight to a row, e.g. 3 = Dorking",
+             "up/down or j/k move · Enter opens, edits or toggles",
+             "Esc or 0 goes back from any settings screen",
+             "i clears the screen and replays the intro",
+             "type flags at the cmd line, e.g. --dork-pages 5",
+             "narrow or piped terminals fall back to the numbered prompt")
+        head("EXAMPLES")
+        for cmd in (
+                f"{PROG} -d example.com",
+                f"{PROG} -d example.com --resolve --show-ips",
+                f"{PROG} -d example.com --probe -o alive.txt --force",
+                f"{PROG} -d example.com --dork --no-google --probe",
+                f"{PROG} -d example.com --resolve --json",
+                f"{PROG} -l scope.txt --probe --urls-only --silent | nuclei -l -",
+                f"{PROG} -d example.com --probe -H 'X-Program: token' -rl 5"):
+            out.write(f"  {dim('$')} {ice(cmd)}\n")
+        out.write("\n")
         return True
     finally:
         USE_COLOR = saved
@@ -1128,6 +1302,7 @@ async def shodan(c, d):
 # ---------------------------------------------------------------- external tools
 EXE = ".exe" if os.name == "nt" else ""
 _GO_DIRS_CACHE = None
+_TOOL_PATHS_CACHE = {}
 
 
 def go_bin_dirs():
@@ -1167,6 +1342,8 @@ def go_bin_dirs():
 
 
 def _tool_paths(name):
+    if name in _TOOL_PATHS_CACHE:
+        return _TOOL_PATHS_CACHE[name]
     out, seen = [], set()
     names = (name + EXE, name) if EXE else (name,)
     raw = [shutil.which(name)] if shutil.which(name) else []
@@ -1180,6 +1357,7 @@ def _tool_paths(name):
         if key not in seen:
             seen.add(key)
             out.append(p)
+    _TOOL_PATHS_CACHE[name] = out
     return out
 
 
@@ -1245,6 +1423,86 @@ def save_config(cfg):
         return True
     except OSError:
         return False
+
+
+ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+ENV_FILE_KEYS = {"SHODAN_API_KEY", "OTX_API_KEY", "CERTSPOTTER_API_TOKEN", "CERTSPOTTER_TOKEN"}
+
+
+def _parse_env_line(line):
+    text = line.strip()
+    if not text or text.startswith("#") or "=" not in text:
+        return None, None
+    if text.startswith("export "):
+        text = text[7:].lstrip()
+    key, _, value = text.partition("=")
+    key, value = key.strip(), value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key or ""):
+        return None, None
+    return key, value
+
+
+def load_env_file():
+    try:
+        with open(ENV_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                key, value = _parse_env_line(line)
+                if key and key in ENV_FILE_KEYS and key not in os.environ:
+                    os.environ[key] = value
+    except OSError:
+        pass
+
+
+def save_env_var(name, value):
+    """Update os.environ and persist the key in the script-adjacent .env file."""
+    value = (value or "").strip()
+    if any(ch in value for ch in "\r\n\x00"):
+        return "value must be a single line"
+    if value:
+        os.environ[name] = value
+    else:
+        os.environ.pop(name, None)
+    try:
+        existed = os.path.exists(ENV_PATH)
+        try:
+            with open(ENV_PATH, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except FileNotFoundError:
+            lines = []
+        out, found = [], False
+        for line in lines:
+            key, _ = _parse_env_line(line)
+            if key == name:
+                found = True
+                if value:
+                    out.append(f"{name}={value}")
+                continue
+            out.append(line)
+        if not found and value:
+            out.append(f"{name}={value}")
+        if not found and not value and not existed:
+            return None
+        tmp = ENV_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            if out:
+                fh.write("\n".join(out) + "\n")
+        os.replace(tmp, ENV_PATH)
+        try:
+            os.chmod(ENV_PATH, 0o600)  # keep saved keys private (POSIX; ACLs cover Windows)
+        except OSError:
+            pass
+        return None
+    except OSError as exc:
+        try:
+            os.unlink(ENV_PATH + ".tmp")  # never leave the key in a stray temp file
+        except OSError:
+            pass
+        return f"could not save .env: {exc}"
+
+
+load_env_file()
 
 
 def find_tool(name):
@@ -1319,6 +1577,8 @@ def install_tools(missing, silent=False, no_prompt=False):
             kv("!", n, f"failed to run go: {exc}", silent, width=12)
             continue
         _GO_DIRS_CACHE = None  # refresh go env dirs after install
+        _TOOL_PATHS_CACHE.clear()
+        _SOURCE_DETAIL_CACHE.clear()
         _PD_CHECKED = False
         _PD.clear()
         ok = rc == 0 and find_tool(n)
@@ -2815,12 +3075,21 @@ async def run_scan(args, domains, prompt_httpx, output_path=None):
 async def menu_scan(args, domain=None):
     out = sys.stdout
     if not domain:
-        out.write("\n" + _prompt_line("domain"))
+        default = getattr(args, "domain", None)
+        label = f"domain [{default}]" if default else "domain"
+        out.write("\n" + _prompt_line(label))
         out.flush()
         line = sys.stdin.readline()
         if not line:
             return
-        domain = line
+        raw = line.strip()
+        if raw:
+            domain = raw
+        elif default:
+            domain = default
+        else:
+            kv("!", "domain", "that doesn't look like a valid domain")
+            return
     domain = normalize_domain(domain)
     if not domain:
         kv("!", "domain", "that doesn't look like a valid domain")
@@ -2830,6 +3099,10 @@ async def menu_scan(args, domain=None):
         return
     a = copy.copy(args)
     a.domain, a.list = domain, None
+    err = _scan_args_error(a)
+    if err:
+        kv("!", "options", err)
+        return
     try:
         out_path = prepare_output(a)
     except ValueError as exc:
@@ -2856,6 +3129,8 @@ def _menu_scan_target(choice):
 
 
 async def menu_loop(args, menu_drawn=False):
+    if _keyboard_input_ready():
+        return await _keyboard_menu_loop(args, menu_drawn=menu_drawn)
     out = sys.stdout
     first = True
     while True:
@@ -2875,18 +3150,1016 @@ async def menu_loop(args, menu_drawn=False):
             await menu_scan(args)
             continue
         if choice in ("i", "intro", "banner"):
+            _clear_screen(out)
             show_banner(out, full=True)
             out.flush()
             continue
         key = next((m[1] for m in MENU if choice in (m[0], m[1])), None)
         if key:
-            render_section(out, key)
+            edit_section(out, key, args)
             continue
         dom = _menu_scan_target(choice)
         if dom:
             await menu_scan(args, dom)
         else:
             render_section(out, choice)
+
+
+def _menu_input(out, label):
+    out.write("\n" + _prompt_line(label))
+    out.flush()
+    line = sys.stdin.readline()
+    if not line:
+        out.write("\n")
+        return None
+    return line.strip()
+
+
+def _interactive_options():
+    """Editable menu settings; validators are looked up at call time."""
+    return {
+        "target": [
+            {"attr": "domain", "flag": "-d, --domain", "kind": "domain",
+             "desc": "default target domain for Scan"},
+        ],
+        "sources": [
+            {"attr": "sources", "flag": "-s, --sources", "kind": "sources",
+             "desc": "only these sources (blank = all)"},
+            {"attr": "exclude", "flag": "-x, --exclude", "kind": "exclude",
+             "desc": "skip these sources (blank = none)"},
+            {"attr": "max_time", "flag": "--max-time", "kind": "float",
+             "desc": "per-phase cut-off seconds",
+             "parse": _float_range(0, 86400, exclusive_lo=True)},
+        ],
+        "dorking": [
+            {"attr": "dork", "flag": "--dork", "kind": "bool",
+             "desc": "Bing + Google site: dorks"},
+            {"attr": "no_google", "flag": "--no-google", "kind": "bool",
+             "desc": "dork with Bing only"},
+            {"attr": "dork_pages", "flag": "--dork-pages", "kind": "int",
+             "desc": "pages per engine", "parse": _int_range(1, 100)},
+            {"attr": "dork_delay", "flag": "--dork-delay", "kind": "float",
+             "desc": "delay between requests (sec)", "parse": _float_range(0, 600)},
+        ],
+        "dns": [
+            {"attr": "resolve", "flag": "--resolve", "kind": "bool",
+             "desc": "DNS resolve + wildcard filtering"},
+            {"attr": "strict_wildcard", "flag": "--strict-wildcard", "kind": "bool",
+             "desc": "drop hosts sharing wildcard DNS IPs"},
+            {"attr": "show_ips", "flag": "--show-ips", "kind": "bool",
+             "desc": "print IPs next to hosts"},
+            {"attr": "probe", "flag": "--probe", "kind": "bool",
+             "desc": "httpx: tech, WAF/CDN, TLS, favicon, flags"},
+            {"attr": "urls_only", "flag": "--urls-only", "kind": "bool",
+             "desc": "probe output = plain URLs (needs probe)"},
+            {"attr": "json", "flag": "--json", "kind": "bool",
+             "desc": "JSON Lines output"},
+            {"attr": "insecure", "flag": "--insecure", "kind": "bool",
+             "desc": "disable TLS verification"},
+            {"attr": "verbose", "flag": "--verbose", "kind": "bool",
+             "desc": "show per-host probe failure reasons"},
+            {"attr": "header", "flag": "-H, --header", "kind": "headers",
+             "desc": "custom headers, ';' separated"},
+            {"attr": "rate_limit", "flag": "-rl, --rate-limit", "kind": "int",
+             "desc": "max probe requests/sec (0 = unlimited)",
+             "parse": _int_range(0, 100000)},
+            {"attr": "probe_timeout", "flag": "--probe-timeout", "kind": "float",
+             "desc": "PD httpx stage limit seconds",
+             "parse": _float_range(0, 86400, exclusive_lo=True)},
+            {"attr": "no_resolve", "flag": "--no-resolve", "kind": "bool",
+             "desc": "skip DNS filtering even with --probe"},
+            {"attr": "threads", "flag": "-t, --threads", "kind": "int",
+             "desc": "concurrency", "parse": _int_range(1, 1000)},
+            {"attr": "timeout", "flag": "--timeout", "kind": "float",
+             "desc": "network timeout seconds",
+             "parse": _float_range(0, 3600, exclusive_lo=True)},
+            {"attr": "allow_redirect_headers", "flag": "--allow-redirect-headers",
+             "kind": "bool",
+             "desc": "keep redirects with custom -H headers"},
+        ],
+        "output": [
+            {"attr": "output", "flag": "-o, --output", "kind": "str",
+             "desc": "save results to file (blank = stdout only)"},
+            {"attr": "force", "flag": "--force", "kind": "bool",
+             "desc": "overwrite existing output file"},
+            {"attr": "silent", "flag": "--silent", "kind": "bool",
+             "desc": "results only, no logs"},
+            {"attr": "no_banner", "flag": "--no-banner", "kind": "bool",
+             "desc": "skip animated intro"},
+            {"attr": "no_color", "flag": "--no-color", "kind": "bool",
+             "desc": "disable colors and animation"},
+        ],
+    }
+
+
+def _option_value(opt, args):
+    value = getattr(args, opt["attr"])
+    kind = opt["kind"]
+    if kind == "bool":
+        return "on" if value else "off"
+    if kind == "sources":
+        return ",".join(sorted(value)) if value else "all"
+    if kind == "exclude":
+        return ",".join(sorted(value)) if value else "none"
+    if kind == "headers":
+        return "; ".join(value) if value else "(none)"
+    if kind == "float":
+        return f"{value:g}"
+    if kind in ("str", "domain"):
+        return str(value) if value else "(not set)"
+    return str(value)
+
+
+def _option_flags(opt):
+    return [part.strip() for part in opt["flag"].split(",") if part.strip()]
+
+
+def _parse_flag_input(text, opts):
+    """Parse a CLI-style '--flag value' / '--flag=value' input."""
+    parts = text.split(None, 1)
+    token = parts[0]
+    value = parts[1].strip() if len(parts) > 1 else None
+    if "=" in token:
+        token, _, inline = token.partition("=")
+        value = inline.strip()
+    for opt in opts:
+        if token in _option_flags(opt):
+            return opt, value
+    raise ValueError(f"unknown option: {token}")
+
+
+def _option_value_hint(opt, args):
+    current = sanitize_text(_option_value(opt, args), 40)
+    hint = f"{opt['flag']} [{current}]"
+    if opt["kind"] in ("int", "float"):
+        hint += " (Enter keeps)"
+    elif opt["kind"] in ("str", "domain", "headers"):
+        hint += " (Enter clears)"
+    elif opt["kind"] == "sources":
+        hint += " (Enter = all)"
+    elif opt["kind"] == "exclude":
+        hint += " (Enter = none)"
+    return hint
+
+
+def _resolve_edit_choice(choice, opts):
+    if choice.startswith("-"):
+        try:
+            opt, value = _parse_flag_input(choice, opts)
+        except ValueError as exc:
+            return None, None, str(exc)
+        return opt, value, None
+    try:
+        idx = int(choice)
+    except ValueError:
+        if len(opts) == 1 and opts[0]["kind"] != "bool":
+            return opts[0], choice, None
+        return None, None, (f"enter a number 1-{len(opts)}, a flag "
+                            f"(e.g. -d example.com), or blank to go back")
+    if not 1 <= idx <= len(opts):
+        return None, None, (f"enter a number 1-{len(opts)}, a flag "
+                            f"(e.g. -d example.com), or blank to go back")
+    return opts[idx - 1], None, None
+
+
+def _table_lines(title, rows, selected=None):
+    cols = shutil.get_terminal_size((100, 30)).columns
+    num_w = len(f"[{len(rows)}]")
+    flag_w = max(display_width(row["label"]) for row in rows)
+    prefix_w = 2 + num_w + 2 + flag_w + 2
+    val_w = max(10, min(26, cols - prefix_w - 2))
+    row_w = prefix_w + val_w
+    desc_w = cols - row_w - 3
+    show_desc = desc_w >= 12
+    full_w = row_w + (2 + desc_w if show_desc else 0)
+    lines = ["  " + section_str(title, 56)]
+    header = ("  " + _styled("#".ljust(num_w), SCARLET, True) + "  "
+              + _styled("OPTION".ljust(flag_w), BONE, True) + "  "
+              + _styled("VALUE".ljust(val_w), EMBER, True))
+    if show_desc:
+        header += "  " + _styled("DESCRIPTION", ASH, True)
+    lines.append(header)
+    lines.append("  " + _styled("─" * max(1, full_w - 2), GHOST))
+    for i, row in enumerate(rows, 1):
+        num_plain = f"[{i}]"
+        flag_txt = sanitize_text(row["label"], flag_w).ljust(flag_w)
+        val_txt = sanitize_text(row["value"], val_w).ljust(val_w)
+        desc_txt = sanitize_text(row["desc"], desc_w) if show_desc else ""
+        is_selected = selected is not None and i - 1 == selected
+        pointer = "❯ " if is_selected else "  "
+        plain = f"{pointer}{num_plain.ljust(num_w)}  {flag_txt}  {val_txt}"
+        if show_desc:
+            plain += "  " + desc_txt.ljust(desc_w)
+        if is_selected:
+            if USE_COLOR:
+                lines.append(BOLD + bg(CRIMSON) + fg(BONE) + plain.ljust(full_w) + RESET)
+            else:
+                lines.append(plain)
+            continue
+        num_cell = _styled(num_plain.ljust(num_w), SCARLET, True)
+        flag_cell = _styled(flag_txt, EMBER)
+        on = row.get("on")
+        if on is True:
+            val_cell = _styled(val_txt, BONE, True)
+        elif on is False:
+            val_cell = _styled(val_txt, ASH)
+        else:
+            val_cell = _styled(val_txt, BONE)
+        line = f"  {num_cell}  {flag_cell}  {val_cell}"
+        if show_desc:
+            line += "  " + dim(desc_txt.ljust(desc_w))
+        lines.append(line)
+    return lines
+
+
+def _settings_rows(opts, args):
+    rows = []
+    for opt in opts:
+        value = getattr(args, opt["attr"])
+        on = bool(value) if opt["kind"] == "bool" else None
+        rows.append({"label": opt["flag"], "value": _option_value(opt, args),
+                     "desc": opt["desc"], "on": on})
+    return rows
+
+
+def _settings_table_lines(key, opts, args, selected=None):
+    return _table_lines(help_section(key)[0] + " SETTINGS",
+                        _settings_rows(opts, args), selected=selected)
+
+
+def _draw_settings(out, key, opts, args):
+    lines = _settings_table_lines(key, opts, args)
+    out.write("\n" + "\n".join(lines) + "\n")
+    out.write(f"\n {dim('0 / Enter = back · switches toggle directly')}\n")
+
+
+def _set_interactive_option(args, opt, raw):
+    global USE_COLOR
+    kind, attr = opt["kind"], opt["attr"]
+    if kind == "bool":
+        text = raw.strip().lower()
+        if text == "":
+            return
+        if text in ("y", "yes", "on", "1", "true"):
+            value = True
+        elif text in ("n", "no", "off", "0", "false"):
+            value = False
+        else:
+            raise ValueError("answer y or n")
+        setattr(args, attr, value)
+        if attr == "no_color":
+            USE_COLOR = (not value) and sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+        return
+    if kind in ("int", "float"):
+        if raw == "":
+            return
+        converter = opt.get("parse") or (int if kind == "int" else float)
+        setattr(args, attr, converter(raw))
+        return
+    if kind == "domain":
+        if raw == "":
+            setattr(args, attr, None)
+            return
+        domain = normalize_domain(raw)
+        if not domain:
+            raise ValueError(f"invalid domain: {raw!r}")
+        setattr(args, attr, domain)
+        return
+    if kind == "str":
+        setattr(args, attr, raw or None)
+        return
+    if kind == "sources":
+        if raw == "" or raw.lower() == "all":
+            setattr(args, attr, None)
+            return
+        setattr(args, attr, _split_source_names(raw, "--sources", set(SOURCES)))
+        return
+    if kind == "exclude":
+        if raw == "" or raw.lower() == "none":
+            setattr(args, attr, None)
+            return
+        setattr(args, attr, _split_source_names(raw, "--exclude", set(SOURCES)))
+        return
+    if kind == "headers":
+        if raw == "":
+            setattr(args, attr, [])
+            return
+        items = [item.strip() for item in raw.split(";") if item.strip()]
+        for item in items:
+            name, sep, value = item.partition(":")
+            if (not sep or not name.strip() or any(ch in name for ch in "\r\n\t ")
+                    or any(ch in value for ch in "\r\n")):
+                raise ValueError(f"invalid header: {item!r} (need 'Name: value')")
+        setattr(args, attr, items)
+        return
+    raise ValueError(f"unsupported option: {attr}")
+
+
+def _edit_tools_menu(out, args):
+    out.write("\n" + section_str("TOOLS", 56) + "\n")
+    for name in ALL_TOOL_PKGS:
+        path = find_tool(name)
+        out.write(f"  {mark('+' if path else '-')} {ice(name.ljust(12))} "
+                  f"{dim(path or 'not installed')}\n")
+    missing = missing_tools()
+    if not missing:
+        out.write(f"\n {mark('+')} all tools installed\n")
+        return True
+    choice = _menu_input(out, f"install {len(missing)} missing tool(s) now? [y/N, 0 = back]")
+    if choice == "0":
+        return True
+    if choice and choice.lower() in ("y", "yes"):
+        install_tools(missing, args.silent, args.no_prompt)
+    return True
+
+
+def edit_section(out, key, args):
+    k = ALIASES.get(key.lower(), key.lower())
+    if k == "tools":
+        return _edit_tools_menu(out, args)
+    opts = _interactive_options().get(k)
+    if not opts:
+        return render_section(out, key)
+    while True:
+        _draw_settings(out, k, opts, args)
+        choice = _menu_input(out, "change # or flag (Enter = back)")
+        if choice is None or choice == "" or choice == "0" \
+                or choice.lower() in ("b", "back", "q"):
+            return True
+        opt, value, err = _resolve_edit_choice(choice, opts)
+        if err:
+            kv("!", "option", err)
+            continue
+        if opt["kind"] == "bool":
+            if value is None:
+                value = "n" if getattr(args, opt["attr"]) else "y"
+            try:
+                _set_interactive_option(args, opt, value)
+            except (ValueError, argparse.ArgumentTypeError) as exc:
+                kv("!", "value", str(exc))
+            continue
+        if value is None:
+            value = _menu_input(out, _option_value_hint(opt, args))
+            if value is None:
+                return True
+        try:
+            _set_interactive_option(args, opt, value)
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            kv("!", "value", str(exc))
+
+
+def _scan_args_error(args):
+    if args.json and args.urls_only:
+        return "--json and --urls-only cannot be used together"
+    if args.urls_only and not args.probe:
+        return "--urls-only requires --probe"
+    if args.resolve and args.no_resolve:
+        return "--resolve and --no-resolve cannot be used together"
+    if args.show_ips and args.no_resolve:
+        return "--show-ips cannot be used with --no-resolve"
+    return None
+
+
+def _read_key():
+    """Read one key press; arrows come back as up/down/left/right."""
+    if msvcrt is not None:
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            code = msvcrt.getwch()
+            return {"H": "up", "P": "down", "K": "left", "M": "right",
+                    "G": "home", "O": "end"}.get(code, "")
+        if ch in ("\r", "\n"):
+            return "enter"
+        if ch == "\x1b":
+            return "esc"
+        if ch in ("\x08", "\x7f"):
+            return "backspace"
+        if ch == "\t":
+            return "tab"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        return ch
+    if termios is not None and tty_mod is not None and select_mod is not None:
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty_mod.setcbreak(fd, termios.TCSADRAIN)
+            raw = os.read(fd, 1)
+            if not raw:
+                return "esc"
+            if raw == b"\x1b":
+                seq = raw
+                for _ in range(4):
+                    ready, _, _ = select_mod.select([fd], [], [], 0.03)
+                    if not ready:
+                        break
+                    seq += os.read(fd, 1)
+                text = seq.decode("ascii", "ignore")
+                if text in ("\x1b[1~", "\x1b[7~", "\x1b[H", "\x1bOH"):
+                    return "home"
+                if text in ("\x1b[4~", "\x1b[8~", "\x1b[F", "\x1bOF"):
+                    return "end"
+                if len(text) >= 3 and text[1] in "[O":
+                    return {"A": "up", "B": "down", "C": "right", "D": "left"}.get(text[2], "")
+                return "esc"
+            if raw in (b"\r", b"\n"):
+                return "enter"
+            if raw in (b"\x08", b"\x7f"):
+                return "backspace"
+            if raw == b"\t":
+                return "tab"
+            if raw == b"\x03":
+                raise KeyboardInterrupt
+            lead = raw[0]
+            if lead >= 0x80:
+                extra = 1 if lead < 0xE0 else 2 if lead < 0xF0 else 3
+                for _ in range(extra):
+                    ready, _, _ = select_mod.select([fd], [], [], 0.03)
+                    if not ready:
+                        break
+                    raw += os.read(fd, 1)
+            return raw.decode("utf-8", "ignore")
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return ""
+
+
+def _keyboard_input_ready():
+    if not (getattr(sys.stdin, "isatty", lambda: False)()
+            and getattr(sys.stdout, "isatty", lambda: False)()):
+        return False
+    if msvcrt is None and (termios is None or tty_mod is None or select_mod is None):
+        return False
+    cols, rows = shutil.get_terminal_size((100, 30))
+    return cols >= 68 and rows >= 26
+
+
+class _LiveBlock:
+    """Redraw one fixed block of terminal lines in place."""
+    def __init__(self, out):
+        self.out = out
+        self.height = 0
+
+    def draw(self, lines):
+        out = self.out
+        if self.height:
+            out.write(f"\033[{self.height}A")
+        for line in lines:
+            out.write("\r\033[2K" + line + "\n")
+        if len(lines) < self.height:
+            extra = self.height - len(lines)
+            for _ in range(extra):
+                out.write("\r\033[2K\n")
+            out.write(f"\033[{extra}A")
+        self.height = len(lines)
+        out.flush()
+
+    def clear(self):
+        if not self.height:
+            return
+        h = self.height
+        self.out.write(f"\033[{h}A")
+        for _ in range(h):
+            self.out.write("\r\033[2K\n")
+        self.out.write(f"\033[{h}A")
+        self.out.flush()
+        self.height = 0
+
+
+def _fit_text(text, limit, tail=False):
+    text = sanitize_text(text)
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if tail:
+        return "…" + text[-(limit - 1):]
+    return text[:limit - 1].rstrip() + "…"
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _clear_screen(out):
+    out.write("\033[2J\033[3J\033[H")
+    out.flush()
+
+
+def _read_line_clear(out, label):
+    """Read a value in cooked mode, then erase the prompt line(s)."""
+    prompt = _prompt_line(label)
+    cols = max(20, shutil.get_terminal_size((100, 30)).columns)
+    out.write(prompt)
+    out.flush()
+    line = sys.stdin.readline()
+    if not line:
+        out.write("\n")
+        return None
+    raw = line.rstrip("\r\n")
+    used = display_width(_ANSI_RE.sub("", prompt)) + display_width(raw.expandtabs(8))
+    n = max(1, (used + cols - 1) // cols)
+    out.write(f"\033[{n}A")
+    for _ in range(n):
+        out.write("\r\033[2K\n")
+    out.write(f"\033[{n}A")
+    out.flush()
+    return raw.strip()
+
+
+def _keyboard_list_lines(title, rows, selected, buffer, message, legend):
+    lines = _table_lines(title, rows, selected=selected)
+    cols = shutil.get_terminal_size((100, 30)).columns
+    lines.append("")
+    lines.append("  " + dim(_fit_text(legend, max(10, cols - 2))))
+    if message:
+        lines.append("  " + mark("!") + " "
+                     + _styled(_fit_text(message, max(10, cols - 8)), SCARLET))
+    else:
+        shown = _fit_text(buffer, max(10, cols - 10), tail=True) if buffer else ""
+        prompt = f"{dim('cmd')} {BOLD}{fg(SCARLET)}❯{RESET}"
+        if shown:
+            prompt += " " + _styled(shown, BONE)
+        lines.append("  " + prompt)
+    return lines
+
+
+def _keyboard_menu_lines(selected, dashboard=False):
+    if dashboard:
+        raw = BANNER.strip("\n").split("\n")
+        width = max(len(line) for line in raw)
+        raw_lines = [line.ljust(width) for line in raw]
+        art = banner_frame(raw_lines, width, 0, width) if USE_COLOR else raw_lines
+        lines = _dashboard_lines(art, interactive=True, selected=selected)
+    else:
+        lines = ["  " + line for line in _menu_box_lines(True, selected=selected)]
+    lines.append("")
+    lines.append("  " + dim("↑↓ move · Enter select · i intro · q quit"))
+    return lines
+
+
+def _keyboard_settings_lines(key, opts, args, selected, buffer, message):
+    return _keyboard_list_lines(
+        help_section(key)[0] + " SETTINGS", _settings_rows(opts, args) + [_back_row()],
+        selected, buffer, message,
+        "↑↓ move · Enter edit/toggle · 0 back · type flag + Enter")
+
+
+def _keyboard_edit_section(out, key, args):
+    k = ALIASES.get(key.lower(), key.lower())
+    if k == "tools":
+        return _keyboard_tools_view(out, args)
+    if k == "sources":
+        return _keyboard_sources_view(out, args)
+    opts = _interactive_options().get(k)
+    if not opts:
+        return render_section(out, key)
+    selected = 0
+    buffer = ""
+    message = ""
+    block = _LiveBlock(out)
+    try:
+        while True:
+            block.draw(_keyboard_settings_lines(k, opts, args, selected, buffer, message))
+            keypress = _read_key()
+            if not keypress:
+                continue
+            if keypress == "esc":
+                if buffer:
+                    buffer = ""
+                    message = ""
+                    continue
+                return True
+            if keypress == "backspace":
+                if buffer:
+                    buffer = buffer[:-1]
+                    message = ""
+                continue
+            if keypress == "home":
+                selected = 0
+                message = ""
+                continue
+            if keypress == "end":
+                selected = len(opts)
+                message = ""
+                continue
+            if keypress == "up" or (not buffer and keypress.lower() == "k"):
+                selected = (selected - 1) % (len(opts) + 1)
+                message = ""
+                continue
+            if keypress == "down" or (not buffer and keypress.lower() == "j"):
+                selected = (selected + 1) % (len(opts) + 1)
+                message = ""
+                continue
+            if not buffer and keypress.lower() == "q":
+                return True
+            if keypress == "left" and not buffer:
+                return True
+            if not buffer and len(keypress) == 1 and keypress.isdigit():
+                n = int(keypress)
+                if n == 0:
+                    return True
+                if n <= len(opts):
+                    selected = n - 1
+                    keypress = "enter"
+                else:
+                    continue
+            if keypress == "enter":
+                message = ""
+                if buffer:
+                    text = buffer.strip()
+                    buffer = ""
+                    if not text:
+                        continue
+                    opt, value, err = _resolve_edit_choice(text, opts)
+                    if err:
+                        message = err
+                        continue
+                    selected = opts.index(opt)
+                else:
+                    if selected >= len(opts):
+                        return True
+                    opt = opts[selected]
+                    value = None
+                if opt["kind"] == "bool":
+                    if value is None:
+                        value = "n" if getattr(args, opt["attr"]) else "y"
+                    try:
+                        _set_interactive_option(args, opt, value)
+                    except (ValueError, argparse.ArgumentTypeError) as exc:
+                        message = str(exc)
+                    continue
+                if value is None:
+                    block.clear()
+                    value = _read_line_clear(out, _option_value_hint(opt, args))
+                    if value is None:
+                        return True
+                try:
+                    _set_interactive_option(args, opt, value)
+                except (ValueError, argparse.ArgumentTypeError) as exc:
+                    message = str(exc)
+                continue
+            if keypress in ("tab",):
+                continue
+            if len(keypress) == 1 and keypress.isprintable():
+                if len(buffer) < 400:
+                    buffer += keypress
+                    message = ""
+    finally:
+        block.clear()
+
+
+def _env_value(name):
+    value = os.environ.get(name, "")
+    if not value and name == "CERTSPOTTER_API_TOKEN":
+        value = os.environ.get("CERTSPOTTER_TOKEN", "")
+    return value
+
+
+def _mask_secret(value):
+    if not value:
+        return "not set"
+    if len(value) <= 4:
+        return "set ••••"
+    return "set …" + value[-4:]
+
+
+def _sync_sources(args, enabled):
+    names = set(SOURCES)
+    enabled = set(enabled) & names
+    if enabled == names:
+        args.sources, args.exclude = None, None
+    elif not enabled:
+        args.sources, args.exclude = None, set(names)
+    else:
+        args.sources, args.exclude = set(enabled), None
+
+
+def _back_row():
+    return {"kind": "back", "label": "0", "value": "back",
+            "desc": "return to menu", "on": None}
+
+
+_SOURCE_DETAIL_CACHE = {}
+
+
+def _source_detail(name):
+    if name not in _SOURCE_DETAIL_CACHE:
+        reason = source_unavailable_reason(name)
+        if reason:
+            detail = reason
+        elif name in TOOL_PKGS:
+            detail = "external tool"
+        elif name in ("shodan", "otx"):
+            detail = "API key set"
+        elif name == "certspotter":
+            detail = "token set" if _env_value("CERTSPOTTER_API_TOKEN") else "optional token"
+        else:
+            detail = "built-in"
+        _SOURCE_DETAIL_CACHE[name] = detail
+    return _SOURCE_DETAIL_CACHE[name]
+
+
+def _source_rows(args, enabled):
+    rows = []
+    for name in SOURCES:
+        rows.append({"kind": "source", "name": name, "label": name,
+                     "value": "on" if name in enabled else "off",
+                     "desc": _source_detail(name), "on": name in enabled})
+    for env_name, label in (("SHODAN_API_KEY", "Shodan key"),
+                            ("OTX_API_KEY", "OTX key"),
+                            ("CERTSPOTTER_API_TOKEN", "Certspotter token")):
+        value = _env_value(env_name)
+        rows.append({"kind": "api", "env": env_name, "label": env_name,
+                     "value": _mask_secret(value), "desc": f"{label} · saved in .env",
+                     "on": bool(value)})
+    rows.append({"kind": "max_time", "label": "--max-time",
+                 "value": f"{args.max_time:g}", "desc": "per-phase cut-off seconds",
+                 "on": None})
+    rows.append(_back_row())
+    return rows
+
+
+def _keyboard_sources_view(out, args):
+    enabled = set(selected_sources(args))
+    source_opts = _interactive_options()["sources"]
+    selected = 0
+    buffer = ""
+    message = ""
+    block = _LiveBlock(out)
+    try:
+        while True:
+            rows = _source_rows(args, enabled)
+            block.draw(_keyboard_list_lines(
+                "SOURCES SETTINGS", rows, selected, buffer, message,
+                "↑↓ move · Enter toggle/set · 0 back · type -s/-x/--max-time + Enter"))
+            keypress = _read_key()
+            if not keypress:
+                continue
+            if keypress == "esc":
+                if buffer:
+                    buffer = ""
+                    message = ""
+                    continue
+                return True
+            if keypress == "backspace":
+                if buffer:
+                    buffer = buffer[:-1]
+                    message = ""
+                continue
+            if keypress == "home":
+                selected = 0
+                message = ""
+                continue
+            if keypress == "end":
+                selected = len(rows) - 1
+                message = ""
+                continue
+            if keypress == "up" or (not buffer and keypress.lower() == "k"):
+                selected = (selected - 1) % len(rows)
+                message = ""
+                continue
+            if keypress == "down" or (not buffer and keypress.lower() == "j"):
+                selected = (selected + 1) % len(rows)
+                message = ""
+                continue
+            if not buffer and keypress.lower() == "q":
+                return True
+            if keypress == "left" and not buffer:
+                return True
+            if not buffer and len(keypress) == 1 and keypress.isdigit():
+                n = int(keypress)
+                if n == 0:
+                    return True
+                if 1 <= n <= len(rows):
+                    selected = n - 1
+                    keypress = "enter"
+                else:
+                    continue
+            if keypress == "enter":
+                message = ""
+                if buffer:
+                    text = buffer.strip()
+                    buffer = ""
+                    if not text:
+                        continue
+                    opt, value, err = _resolve_edit_choice(text, source_opts)
+                    if err:
+                        message = err
+                        continue
+                    if value is None:
+                        block.clear()
+                        value = _read_line_clear(out, _option_value_hint(opt, args))
+                        if value is None:
+                            return True
+                    try:
+                        _set_interactive_option(args, opt, value)
+                    except (ValueError, argparse.ArgumentTypeError) as exc:
+                        message = str(exc)
+                    else:
+                        enabled = set(selected_sources(args))
+                        if opt["attr"] == "max_time":
+                            selected = len(rows) - 2
+                    continue
+                row = rows[selected]
+                if row["kind"] == "back":
+                    return True
+                kind = row["kind"]
+                if kind == "source":
+                    if row["name"] in enabled:
+                        enabled.remove(row["name"])
+                    else:
+                        enabled.add(row["name"])
+                    _sync_sources(args, enabled)
+                    message = ""
+                elif kind == "api":
+                    block.clear()
+                    value = _read_line_clear(
+                        out, f"{row['env']} (Enter keeps, - clears)")
+                    if value is None:
+                        return True
+                    value = value.strip()
+                    if value == "":
+                        continue
+                    if value == "-":
+                        value = ""
+                    err = save_env_var(row["env"], value)
+                    _SOURCE_DETAIL_CACHE.clear()
+                    message = err or ("saved to .env" if value else "cleared from .env")
+                elif kind == "max_time":
+                    block.clear()
+                    value = _read_line_clear(
+                        out, f"--max-time [{args.max_time:g}] (Enter keeps)")
+                    if value is None:
+                        return True
+                    try:
+                        _set_interactive_option(args, source_opts[-1], value)
+                        message = ""
+                    except (ValueError, argparse.ArgumentTypeError) as exc:
+                        message = str(exc)
+                continue
+            if keypress in ("tab",):
+                continue
+            if len(keypress) == 1 and keypress.isprintable():
+                if len(buffer) < 400:
+                    buffer += keypress
+                    message = ""
+    finally:
+        block.clear()
+
+
+def _tool_rows():
+    rows = []
+    for name in ALL_TOOL_PKGS:
+        path = find_tool(name)
+        rows.append({"kind": "tool", "name": name, "label": name,
+                     "value": "installed" if path else "not installed",
+                     "desc": sanitize_text(path, 44) or ALL_TOOL_PKGS[name],
+                     "on": bool(path)})
+    go = shutil.which("go")
+    rows.append({"kind": "info", "label": "go",
+                 "value": "installed" if go else "not installed",
+                 "desc": sanitize_text(go, 44) or "needed by --install-tools",
+                 "on": bool(go)})
+    rows.append(_back_row())
+    return rows
+
+
+def _keyboard_tools_view(out, args):
+    rows = _tool_rows()
+    selected = 0
+    message = ""
+    block = _LiveBlock(out)
+    try:
+        while True:
+            block.draw(_keyboard_list_lines(
+                "TOOLS SETTINGS", rows, selected, "", message,
+                "↑↓ move · Enter install selected · 0 back"))
+            keypress = _read_key()
+            if not keypress:
+                continue
+            if keypress == "esc":
+                return True
+            if keypress == "home":
+                selected = 0
+                message = ""
+                continue
+            if keypress == "end":
+                selected = len(rows) - 1
+                message = ""
+                continue
+            if keypress in ("up", "k"):
+                selected = (selected - 1) % len(rows)
+                message = ""
+                continue
+            if keypress in ("down", "j"):
+                selected = (selected + 1) % len(rows)
+                message = ""
+                continue
+            if keypress in ("q", "left"):
+                return True
+            if len(keypress) == 1 and keypress.isdigit():
+                n = int(keypress)
+                if n == 0:
+                    return True
+                if 1 <= n <= len(rows):
+                    selected = n - 1
+                    keypress = "enter"
+                else:
+                    continue
+            if keypress == "enter":
+                row = rows[selected]
+                if row["kind"] == "back":
+                    return True
+                if row["kind"] != "tool":
+                    message = "nothing to do for this row"
+                    continue
+                if find_tool(row["name"]):
+                    message = f"{row['name']} is already installed"
+                    continue
+                block.clear()
+                install_tools([row["name"]], args.silent, args.no_prompt)
+                _clear_screen(out)
+                rows = _tool_rows()
+                selected = min(selected, len(rows) - 1)
+                message = ""
+                block.height = 0
+                continue
+    finally:
+        block.clear()
+
+
+def _show_examples_view(out):
+    r = help_section("examples")
+    lines = ["  " + section_str(r[0], 56)]
+    for line in r[1]:
+        lines.append("  " + line)
+    lines.append("")
+    lines.append("  " + dim("press any key to return"))
+    block = _LiveBlock(out)
+    block.draw(lines)
+    _read_key()
+    block.clear()
+
+
+async def _keyboard_menu_loop(args, menu_drawn=False):
+    out = sys.stdout
+    entries = _menu_entries(True)
+    selected = 0
+    block = _LiveBlock(out)
+    dashboard = bool(menu_drawn)
+    if dashboard:
+        block.height = len(BANNER.strip("\n").split("\n"))
+    try:
+        while True:
+            block.draw(_keyboard_menu_lines(selected, dashboard=dashboard))
+            keypress = _read_key()
+            if not keypress:
+                continue
+            if keypress in ("up", "k"):
+                selected = (selected - 1) % len(entries)
+                continue
+            if keypress in ("down", "j"):
+                selected = (selected + 1) % len(entries)
+                continue
+            if keypress == "home":
+                selected = 0
+                continue
+            if keypress == "end":
+                selected = len(entries) - 1
+                continue
+            match = next((i for i, entry in enumerate(entries)
+                          if len(keypress) == 1 and entry[0] == keypress), None)
+            if match is not None:
+                selected = match
+                keypress = "enter"
+            if keypress in ("q", "esc"):
+                block.clear()
+                return
+            if keypress == "i":
+                block.clear()
+                _clear_screen(out)
+                if dashboard:
+                    show_console(out, True)
+                    block.height = len(BANNER.strip("\n").split("\n"))
+                else:
+                    show_banner(out, full=True)
+                    out.flush()
+                continue
+            if keypress in ("enter", "right"):
+                _, name, _, _, _ = entries[selected]
+                if name == "quit":
+                    block.clear()
+                    return
+                block.clear()
+                if name == "scan":
+                    await menu_scan(args)
+                elif name == "examples":
+                    _show_examples_view(out)
+                else:
+                    _keyboard_edit_section(out, name, args)
+                continue
+    finally:
+        block.clear()
 
 
 def _int_range(lo, hi=None):
@@ -2922,6 +4195,8 @@ async def main():
     global USE_COLOR
     p = argparse.ArgumentParser(prog=PROG, add_help=False)
     p.add_argument("-h", "--help", nargs="?", const="", default=None)
+    p.add_argument("--help-full", action="store_true",
+                   help="show the complete guide: every option, default, env var and example")
 
     def _err(msg):
         kv("!", "error", f"{msg}  (run {PROG} -h)")
@@ -2976,6 +4251,9 @@ async def main():
         return
     if args.help == "":  # "-h" / "--help" with no section: always static help, even on a TTY
         show_help(None)
+        return
+    if getattr(args, "help_full", False):
+        show_full_help()
         return
     if args.no_color:
         USE_COLOR = False
